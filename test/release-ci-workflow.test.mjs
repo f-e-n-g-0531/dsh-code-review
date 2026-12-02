@@ -21,6 +21,7 @@ test('publication verifies CI evidence and independently checks the exact shippe
   const [, release] = (await workflow()).split(/^  release:/m);
   assert.ok(release.includes('RELEASE_CI_RUN_ID: ${{ inputs.ci_run_id }}'));
   assert.ok(release.includes('actions: read'));
+  assert.match(release, /^    environment: npm-release$/m);
   const steps = ['run: node scripts/verify-release-ci.mjs', 'name: Pack and verify install', 'npm pack', 'npm install', 'node "$GITHUB_WORKSPACE/scripts/verify-installed.mjs"', 'name: Preserve exact release artifact', 'npm publish ./release/*.tgz', 'run: node scripts/verify-published.mjs', 'gh release create', 'gh release download', 'cmp "release/$package"', 'sha256sum --check'];
   let last = -1;
   for (const step of steps) {

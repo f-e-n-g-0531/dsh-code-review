@@ -74,6 +74,7 @@ jobs:
           node "$GITHUB_WORKSPACE/scripts/verify-installed.mjs" "$checkdir/install"
   release:
     if: github.event_name == 'workflow_dispatch' && inputs.publish && startsWith(github.ref, 'refs/tags/')
+    environment: npm-release
     runs-on: ubuntu-latest
     permissions:
       contents: write
