@@ -2,6 +2,10 @@
 
 本文件介绍对使用者有意义的变化。安装与参数见 [README](README.md)，本次发布正文见 [发布说明](RELEASE-NOTES.md)。历史提交和安装包保留在 [GitHub Releases](https://github.com/f-e-n-g-0531/dsh-code-review/releases)；本文不把开发日志当作功能介绍。
 
+## 0.96.3 — 双渠道独立部署
+
+- npm 与 GitHub Release 分别记录部署状态，共用同一份安装包；审核功能及安装方式不变。
+
 ## 0.96.2 — 正式发布环境
 
 - GitHub Actions 的正式发布任务绑定 `npm-release` 环境；标签测试和插件审核行为不变。

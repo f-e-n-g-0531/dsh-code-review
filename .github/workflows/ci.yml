@@ -13,6 +13,10 @@ on:
   push:
     tags:
       - 'v[0-9]*.[0-9]*.[0-9]*'
+# Serialize the entire publish graph, not just its preparation job.
+concurrency:
+  group: ${{ github.event_name == 'workflow_dispatch' && inputs.publish && format('release-{0}', github.ref) || format('ci-{0}', github.run_id) }}
+  cancel-in-progress: false
 permissions:
   contents: read
 jobs:
@@ -72,26 +76,23 @@ jobs:
           npm init -y >/dev/null
           npm install --ignore-scripts "${packages[0]}"
           node "$GITHUB_WORKSPACE/scripts/verify-installed.mjs" "$checkdir/install"
-  release:
+  prepare-release:
     if: github.event_name == 'workflow_dispatch' && inputs.publish && startsWith(github.ref, 'refs/tags/')
-    environment: npm-release
+      && github.run_attempt == 1
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
       actions: read
-    concurrency:
-      group: release-${{ github.ref }}
-      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
         with:
           # Pin every job to the commit resolved from the triggering ref.
           ref: ${{ github.sha }}
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          registry-url: https://registry.npmjs.org
           cache: npm
       - run: node scripts/verify-tag.mjs
       - name: Verify frozen-tag four-matrix CI evidence
@@ -123,7 +124,37 @@ jobs:
           path: release/
           if-no-files-found: error
           retention-days: 30
+
+  publish-npm:
+    needs: prepare-release
+    environment: npm-release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-${{ github.ref_name }}-${{ github.run_id }}
+          path: release/
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+      - name: Verify original release artifact
+        run: node scripts/verify-release-artifact.mjs
+      - name: Check npm version is unpublished
+        if: github.run_attempt == 1
+        run: node scripts/check-npm-version-absent.mjs
       - name: Publish npm
+        if: github.run_attempt == 1
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_AUTOMATION_TOKEN }}
         shell: bash
@@ -133,11 +164,45 @@ jobs:
           npm publish ./release/*.tgz --access public --registry https://registry.npmjs.org
       - name: Verify registry artifact
         run: node scripts/verify-published.mjs
-      - name: Publish GitHub Release
+
+  publish-github:
+    needs: [prepare-release, publish-npm]
+    environment: code-review-release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-${{ github.ref_name }}-${{ github.run_id }}
+          path: release/
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+      - name: Verify original release artifact
+        run: node scripts/verify-release-artifact.mjs
+      - name: Reverify registry artifact
+        run: node scripts/verify-published.mjs
+      - name: Publish GitHub Release if absent
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
-        run: gh release create "$GITHUB_REF_NAME" release/*.tgz release/SHA256SUMS.txt --verify-tag --title "$GITHUB_REF_NAME" --notes-file RELEASE-NOTES.md
+        run: |
+          set -euo pipefail
+          if node scripts/check-github-release.mjs; then
+            gh release create "$GITHUB_REF_NAME" release/*.tgz release/SHA256SUMS.txt --verify-tag --title "$GITHUB_REF_NAME" --notes-file RELEASE-NOTES.md
+          else
+            result=$?
+            if [ "$result" -ne 3 ]; then exit "$result"; fi
+          fi
       - name: Verify published GitHub Release artifact
         env:
           GH_TOKEN: ${{ github.token }}
