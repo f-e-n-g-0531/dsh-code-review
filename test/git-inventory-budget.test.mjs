@@ -105,16 +105,20 @@ test('large tracked resource inventory allows exact Git selection without readin
 
 test('working Git source and metadata overflow fail before reads', async t => {
   const { root, git, put } = await fixture(t);
-  const long = 'x'.repeat(200) + '.js';
-  await put(long, 'first'); await put('second.js', 'second');
+  // Exceed the command output budget in aggregate, not the Windows path limit.
+  const names = Array.from({ length: 24 }, (_, i) => 'source-' + i + '.js');
+  await Promise.all(names.map(name => put(name, 'before')));
   await git('add', '--all'); await git('commit', '-qm', 'before');
-  await put(long, 'changed-first'); await put('second.js', 'changed-second');
+  await Promise.all(names.map(name => put(name, 'after')));
   const result = await observe(() => captureGit(root, { maxFiles: 1 }));
   assert.match(result.error?.message, /Change count limit/);
   assert.equal(result.treeQueries, 0);
   assert.equal(result.sourceStdoutBytes, 0);
   assert.equal(result.localSourceBytes, 0);
-  const metadataLimit = await observe(() => captureGit(root, { selectedPaths: [], maxBytes: Buffer.byteLength(root) + 3 }));
+  const rootBytes = (await git('rev-parse', '--show-toplevel')).length;
+  const statusBytes = (await git('status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none')).length;
+  assert.ok(statusBytes > rootBytes, 'fixture must overflow only the status output');
+  const metadataLimit = await observe(() => captureGit(root, { selectedPaths: [], maxBytes: rootBytes }));
   assert.match(metadataLimit.error?.message, /inventory byte limit/);
   assert.equal(metadataLimit.sourceStdoutBytes, 0);
 });
