@@ -1,3 +1,5 @@
+import { changeInventoryNotice } from './change-inventory-summary.mjs';
+
 const FILE_STATES = ['completed', 'excluded', 'blocked', 'failed', 'cancelled', 'pending', 'running', 'interrupted'];
 const STATUS_LABELS = { completed: '已完成', partial: '部分完成', failed: '执行失败', cancelled: '已取消', interrupted: '已中断', pending: '待执行', running: '执行中' };
 const rows = value => Array.isArray(value) ? value : [];
@@ -234,6 +236,8 @@ export function reportSummaryMarkdown(report = {}) {
   const headline = firstCounts + state + (data.outdated ? '；报告已过期' : '') + '；' +
     (counts.total ? '记录 ' + counts.total + ' 个候选问题' : '未记录候选问题') + '；不得据此放行。';
   const output = ['', '## 结论摘要', '- ' + headline];
+  const inventoryNotice = changeInventoryNotice(report.changeInventory);
+  if (inventoryNotice) output.push('- ' + inventoryNotice);
   output.push(...singlePassCompletionMarkdown(report, { technical: true }));
   if (data.singlePass) output.push('- 保证等级：单模型候选（未独立复核）；仅完成宿主响应格式、身份与锚点校验，不是独立证据确认或因果证明，不可当放行。');
   if (data.modelComparison.supported) output.push('- 模型跨文件比较支持 ' + data.modelComparison.supported + ' 项（模型判断新增 ' + data.modelComparison.introduced + '，原有 ' + data.modelComparison.preexisting + '）；关系由模型判断，未证明因果，不计入上述严格新增／原有支持统计。');

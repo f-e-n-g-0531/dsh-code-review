@@ -9,10 +9,45 @@ import { measureSnapshotCommand, measureSnapshotLocalSource } from './snapshot-c
 
 const flags = ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false'];
 const STATUS_ARGS = ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none'];
+export const GIT_SOURCE_MAX_FILES = 200;
+export const GIT_INVENTORY_MAX_ENTRIES = 10_000;
+export const GIT_INVENTORY_MAX_BYTES = 4 * 1024 * 1024;
+
+// Keep the legacy files list when small; larger inventories cannot widen the
+// downstream review input or turn a metadata-only exclusion into a source.
+export function projectGitChangeInventory(candidates) {
+  const compact = candidates.length > GIT_SOURCE_MAX_FILES;
+  const files = [], excluded = [];
+  for (const { item, exclusion } of candidates) {
+    if (exclusion) {
+      item.eligibility = 'excluded';
+      item.reason = exclusion;
+      if (compact) {
+        const reasonCode = exclusion === 'Credential path excluded' ? 'credential-path'
+          : exclusion === 'Not explicitly selected' ? 'not-selected'
+          : exclusion.startsWith('Filtered folder: ') ? 'filtered-folder' : 'filtered-resource';
+        excluded.push({ ...item, reasonCode });
+        continue;
+      }
+    }
+    files.push(item);
+  }
+  return { files, ...(compact ? { changeInventory: { total: candidates.length, excluded } } : {}) };
+}
 const git = (cwd, args, options) => measureSnapshotCommand(() => checked('git', [...flags, ...args], { ...options, cwd }), args[0] === 'cat-file' ? 'source' : args[1] === 'ls-tree' ? 'tree' : 'metadata');
 const gitStatus = (cwd, args, options) => measureSnapshotCommand(() => run('git', [...flags, ...args], { ...options, cwd }), 'metadata');
 const readWorktree = (root, name, options) => measureSnapshotLocalSource(() => readLocal(root, name, options));
 const text = bytes => new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+
+async function readChangeStatus(root, options) {
+  try {
+    return await git(root, STATUS_ARGS, { ...options, maxBytes: Math.min(options.maxBytes ?? GIT_INVENTORY_MAX_BYTES, GIT_INVENTORY_MAX_BYTES) });
+  } catch (error) {
+    options.signal?.throwIfAborted();
+    if (error.message === 'Command output limit exceeded') throw new Error('Git change inventory byte limit exceeded');
+    throw error;
+  }
+}
 
 async function resolveRoot(cwd, options) {
   const top = text(await git(cwd, ['rev-parse', '--show-toplevel'], options)).replace(/\r?\n$/, '');
@@ -39,6 +74,7 @@ function parseChanges(bytes) {
     const name = records[i].slice(3);
     let oldPath;
     if (/[RC]/.test(rawStatus)) oldPath = records[++i];
+    if (changes.length >= GIT_INVENTORY_MAX_ENTRIES) throw new Error('Git change inventory entry limit exceeded');
     changes.push({ path: name, ...(oldPath ? { oldPath } : {}), rawStatus });
   }
   return changes;
@@ -81,15 +117,9 @@ function scopeEntry(change, scope) {
 }
 
 /** Resolve only reviewable changed baselines; never enumerate the whole HEAD tree. */
-async function resolveBaselines(root, head, changes, selectedPaths, options, signal) {
+async function resolveBaselines(root, head, changes, options, signal) {
   const base = new Map();
-  const requested = [...new Set(changes
-    .filter(change =>
-      !isSecretPath(change.path) &&
-      !isSecretPath(change.oldPath) &&
-      (!selectedPaths || selectedPaths.includes(change.path)) &&
-      (change.rawStatus !== '??' || selectedPaths?.includes(change.path)))
-    .map(change => relativePath(change.oldPath ?? change.path)))];
+  const requested = [...new Set(changes.map(change => relativePath(change.oldPath ?? change.path)))];
   await lookupGitTreePaths(head, base, requested, args => git(root, args, options), {
     signal, maxBytes: options.maxBytes ?? 8 * 1024 * 1024, errorMessage: 'Invalid changed baseline lookup',
   });
@@ -173,39 +203,36 @@ async function readWorktreeRight(root, change, options) {
 }
 
 export async function captureGit(cwd, options = {}) {
-  const { signal, selectedPaths, maxFiles = 200, maxFileBytes = 256 * 1024 } = options;
+  const { signal, selectedPaths, maxFiles = GIT_SOURCE_MAX_FILES, maxFileBytes = 256 * 1024 } = options;
+  if (!Number.isSafeInteger(maxFiles) || maxFiles < 1 || maxFiles > GIT_SOURCE_MAX_FILES) throw new Error('Invalid Git source file limit');
   const scope = changeScope(options.changeScope);
-  if (selectedPaths) for (const name of selectedPaths) relativePath(name);
+  if (selectedPaths !== undefined && (!Array.isArray(selectedPaths) || selectedPaths.some(p => relativePath(p) !== p))) throw new Error('Invalid selected paths');
+  const selected = selectedPaths && new Set(selectedPaths);
   const root = await resolveRoot(cwd, options);
-  const before = await git(root, STATUS_ARGS, options);
-  const head = await resolveHead(root, options);
+  const before = await readChangeStatus(root, options);
   const changes = changesInScope(parseChanges(before), scope);
-  const counted = changes.filter(change => change.rawStatus !== '??' || selectedPaths?.includes(change.path));
-  if (counted.length > maxFiles) throw new Error('Change count limit exceeded; narrow repository scope');
+  const head = await resolveHead(root, options);
   const known = new Set(changes.map(c => c.path));
-  const filter = diffFilter(options);
-  const excluded = new Map(changes.map(change => {
-    const { path, oldPath } = scopeEntry(change, scope);
-    return [change, filter.reason(path) ?? (oldPath ? filter.reason(oldPath) : undefined)];
-  }));
-  const included = changes.filter(change => !excluded.get(change));
   if (selectedPaths?.some(p => !known.has(p))) throw new Error('Selected path is not a current change in the selected scope');
+  const filter = diffFilter(options);
+  const candidates = changes.map(change => {
+    const entry = scopeEntry(change, scope);
+    const exclusion = isSecretPath(change.path) || isSecretPath(change.oldPath) ? 'Credential path excluded'
+      : (selected || change.rawStatus === '??') && !selected?.has(change.path) ? 'Not explicitly selected'
+        : filter.reason(entry.path) ?? (entry.oldPath ? filter.reason(entry.oldPath) : undefined);
+    return { change, exclusion, item: { ...entry, id: hash(change.path), eligibility: 'reviewable', properties: [] } };
+  });
+  const included = candidates.filter(candidate => !candidate.exclusion);
+  if (included.length > maxFiles) throw new Error('Change count limit exceeded for Git source capture; narrow repository scope');
+  const manifest = projectGitChangeInventory(candidates);
   const projectedBefore = scope === 'worktree' ? null : JSON.stringify(changes.map(change => scopeEntry(change, scope)));
-  const baselines = scope !== 'unstaged' && head ? await resolveBaselines(root, head, included, selectedPaths, options, signal) : new Map();
-  const indexNames = scope === 'worktree' ? [] : [...new Set(included.filter(change => change.rawStatus !== '??').map(change => change.path))];
+  const baselines = scope !== 'unstaged' && head ? await resolveBaselines(root, head, included.map(({ change }) => change), options, signal) : new Map();
+  const indexNames = scope === 'worktree' ? [] : [...new Set(included.filter(({ change }) => change.rawStatus !== '??').map(({ change }) => change.path))];
   const indexEntries = scope === 'worktree' ? new Map() : await resolveIndexEntries(root, indexNames, options);
   const indexBefore = indexIdentity(indexEntries, indexNames);
 
-  const files = [];
-  for (const change of changes) {
+  for (const { change, item } of included) {
     signal?.throwIfAborted();
-    const item = { ...scopeEntry(change, scope), id: hash(change.path), eligibility: 'reviewable', properties: [] };
-    files.push(item);
-    if (isSecretPath(change.path) || isSecretPath(change.oldPath)) { item.eligibility = 'excluded'; item.reason = 'Credential path excluded'; continue; }
-    if ((selectedPaths && !selectedPaths.includes(change.path)) || (change.rawStatus === '??' && !selectedPaths?.includes(change.path))) {
-      item.eligibility = 'excluded'; item.reason = 'Not explicitly selected'; continue;
-    }
-    if (excluded.get(change)) { item.eligibility = 'excluded'; item.reason = excluded.get(change); continue; }
     try {
       relativePath(change.path);
       if (change.oldPath) relativePath(change.oldPath);
@@ -227,7 +254,7 @@ export async function captureGit(cwd, options = {}) {
     }
   }
 
-  const after = await git(root, STATUS_ARGS, options);
+  const after = await readChangeStatus(root, options);
   const scopeUnchanged = scope === 'worktree'
     ? after.equals(before)
     : JSON.stringify(changesInScope(parseChanges(after), scope).map(change => scopeEntry(change, scope))) === projectedBefore;
@@ -239,7 +266,7 @@ export async function captureGit(cwd, options = {}) {
     if (indexIdentity(entriesAfter, indexNames) !== indexBefore) throw new Error('Index changed during capture');
   }
   if (scope !== 'staged') {
-    for (const file of files.filter(f => f.right)) {
+    for (const file of manifest.files.filter(f => f.right)) {
       if (file.rightExists) {
         if ((await readWorktree(root, file.path, options)).hash !== file.right.hash) throw new Error('Content changed during capture');
       } else {
@@ -249,6 +276,6 @@ export async function captureGit(cwd, options = {}) {
       }
     }
   }
-  const snapshot = { schemaVersion: 1, vcs: 'git', root, baseline: head, ...(scope === 'worktree' ? {} : { changeScope: scope }), files };
+  const snapshot = { schemaVersion: 1, vcs: 'git', root, baseline: head, ...(scope === 'worktree' ? {} : { changeScope: scope }), ...manifest };
   return { ...snapshot, id: hash(JSON.stringify(snapshot)) };
 }

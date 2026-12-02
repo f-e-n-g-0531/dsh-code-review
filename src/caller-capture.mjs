@@ -6,11 +6,11 @@ import {readLocal} from './content.mjs';
 import {isSecretPath} from './secret-path.mjs';
 
 // Called only by preview capture, never by a model retrieval request.
-export async function captureCallers(root, files, scopes, options={}) {
+export async function captureCallers(root, files, scopes, options={}, { read = readLocal, excludedChangedPaths = [] } = {}) {
  const signal=captureSignal(options.signal);
  const bounded={...options,signal,maxFileBytes:Math.min(options.maxFileBytes??256*1024,256*1024)};
  const index=await gitCallerIndex(root,scopes,bounded);
- const changed=new Set(files.flatMap(f=>[f.path,...(f.oldPath?[f.oldPath]:[])]));
+ const changed=new Set([...files.flatMap(f=>[f.path,...(f.oldPath?[f.oldPath]:[])]),...excludedChangedPaths]);
  const rules=new Set(options.rulePaths??[]),scanned=[],skipped=[];
  let scannedBytes=0;
  for(const name of index.paths){
@@ -19,7 +19,7 @@ export async function captureCallers(root, files, scopes, options={}) {
   if(!/\.(mjs|cjs|js|jsx|ts|tsx|c|cc|cpp|cxx|h|hh|hpp|hxx|shader|hlsl|glsl|cginc|hlsli|compute)$/i.test(name)){skipped.push({path:name,reason:'Unsupported caller language'});continue;}
   if(scanned.length>=128)throw new Error('Caller scan file limit exceeded');
   // Read failures are fatal: unread bytes are not negative search evidence.
-  const content=await readLocal(root,name,bounded);
+  const content=await read(root,name,bounded);
   scannedBytes+=content.bytes;
   if(scannedBytes>1024*1024)throw new Error('Caller scan byte limit exceeded');
   scanned.push({path:name,...content});
@@ -30,7 +30,7 @@ export async function captureCallers(root, files, scopes, options={}) {
  let verifiedBytes=0;
  const verify=async()=>{
  for(const source of scanned){
-  const again=await readLocal(root,source.path,bounded);verifiedBytes+=again.bytes;
+  const again=await read(root,source.path,bounded);verifiedBytes+=again.bytes;
   if(verifiedBytes>2*1024*1024)throw new Error('Caller verification byte limit exceeded');
   if(again.hash!==source.hash)throw new Error('Caller scan source changed during capture');
  }

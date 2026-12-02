@@ -17,6 +17,10 @@
 
 第二条命令只读取固定合成输入，校验内容指纹并计算初始输入大小，不调用模型。输出不含源码或答案标签；它也不是宿主执行授权。
 
+## 三档同材料裁决
+
+[固定小样本流程](THREE-ARM.md)对照默认单次、显式 staged 深审和无插件一次模型调用。准备模板、评分和专项测试均离线；任何真实运行都另需授权，不把合成测试作为质量成绩。
+
 ## 真实事件评测合同
 
 [incident-eval.mjs](incident-eval.mjs)校验并评估外部注入的完整实际report与专家裁决，[schema](incidents.schema.json)定义固定快照／版本／模型身份、预注册全部runIds和confirmed/unadjudicated。confirmed中的reviewer与judgementRef是外部裁决声明，不是加密签名；评测器不自动确认专家身份或从模型判定推导金标。候选裁决必须绑定report精确JSON SHA256与索引。缺失、失败和partial保留所有预注册分母；未裁决或无金标时precision/recall为null，不以0冒充无缺陷。误报、有害建议、已处置与未完成分别统计。

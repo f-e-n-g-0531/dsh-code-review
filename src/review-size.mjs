@@ -16,7 +16,8 @@ export function reviewSize(snapshot, report, plan) {
   const metric = key => metrics.reduce((sum, row) => sum + (count(row[key]) ? row[key] : 0), 0);
   return {
     unit: 'UTF-8 bytes', oldSourceBytes, newSourceBytes, sourceBytes: oldSourceBytes + newSourceBytes, contextBytes,
-    sourceFileCount: approved.length, excludedFileCount: files.filter(file => file.eligibility === 'excluded').length,
+    sourceFileCount: approved.length,
+    excludedFileCount: files.filter(file => file.eligibility === 'excluded').length + rows(snapshot?.changeInventory?.excluded).length,
     initialInputBytes: measured.length ? measured.reduce((sum, value) => sum + value, 0) : null,
     initialInputUnits: measured.length,
     modelPayloadInputBytes: calls ? metric('inputBytes') : null,

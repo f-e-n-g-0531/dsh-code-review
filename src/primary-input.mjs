@@ -28,7 +28,7 @@ export function preparePrimaryInput(input, file, { instructions, scope, grouping
 
   let base = {
     ...(input.projectScope ? { projectScope: input.projectScope, reviewNotice: 'Full current-file review; empty left is a sentinel, not a historical baseline. changes are transport coordinates only, do not infer introduced regression.' } : {}),
-    ...(input.changeScope ? { changeScope: input.changeScope, changeScopeNotice: changeScopeNotice(input.changeScope) } : {}),
+    ...(input.changeScope ? { changeScope: input.changeScope, changeScopeNotice: changeScopeNotice(input.changeScope, input.stagedContext) } : {}),
     ...(input.history ? { contextSideNotice: CONTEXT_SIDE_NOTICE } : {}),
     ...(input.businessRequirement !== undefined ? { businessRequirement: input.businessRequirement, requirementNotice: REQUIREMENT_NOTICE } : {}),
     defectGuidance: defectGuidance(file.path, file.rightExists === false ? file.left.text : file.right.text),

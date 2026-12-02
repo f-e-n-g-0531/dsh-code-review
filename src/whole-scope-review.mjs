@@ -158,7 +158,7 @@ export async function reviewWholeScope(snapshot, model, options = {}) {
       Object.assign(stateById.get(item.fileId), { status: 'blocked', blockCode: 'WHOLE_SCOPE_INPUT_BUDGET', requiredBytes: item.requiredBytes, reason: '完整文件超过单次输入预算，不拆窗口或省略正文。' });
       report.limitations.push({ fileId: item.fileId, text: '完整文件输入超限，未执行主审。' });
     }
-    for (const key of ['changeScope', 'history', 'workingScope', 'mergeSources', 'effectiveMergeSources', 'callerDiscovery', 'autoContext']) if (input[key] !== undefined) report[key] = structuredClone(input[key]);
+    for (const key of ['changeScope', 'stagedContext', 'history', 'workingScope', 'mergeSources', 'effectiveMergeSources', 'callerDiscovery', 'autoContext']) if (input[key] !== undefined) report[key] = structuredClone(input[key]);
     if (input.callerDiscovery) report.limitations.push({ text: '调用者发现仅限批准来源，不证明真实调用或完整覆盖。' });
     if (input.autoContext?.truncated || input.autoContext?.candidates?.some(item => item.status === 'blocked')) report.limitations.push({ text: '自动上下文存在截断或阻塞，仅实际捕获内容可用于证据。' });
     if (plan.batches.length > 1) report.limitations.push({ text: '整体范围按字节分为多个批次；跨 batch 边界关系未核查，不声明整体范围完整覆盖。' });

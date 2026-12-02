@@ -3,6 +3,7 @@ import os from 'node:os';
 import { createReviewJobs } from './review-jobs.mjs';
 import { validateApprovedExecutionArgs } from './approved-execution.mjs';
 import { reviewToolOutput } from './tool-view.mjs';
+import { changeInventoryNotice } from './change-inventory-summary.mjs';
 
 const START_DESCRIPTION = 'Start a durable background preview or confirmed review. Returns a job ID immediately, NOT task completion. Keep the user request active using code_review_wait until terminal status; never final-answer only that a task started. Preview phase never sends source. Always inspect the captured preview internally. An explicit current user request to review the selected code authorizes execution when the preview matches its scope/model/destination: proceed with phase=execute, previewId and confirmed=true without asking for duplicate confirmation. If the user requested preview only or explicitly asked to wait for confirmation, do not execute. Ask for scope expansion, a changed authorized model/destination, or unclear authorization. Host permissions and snapshot/identity checks still apply. Use code_review_status to collect progress/results; code_review_cancel to stop. Does not automatically resume after host restart or grant new source approval.';
 const START_PARAMETERS = { type: 'object', additionalProperties: false, properties: { phase: { type: 'string', enum: ['preview', 'execute'] }, previewArgs: { type: 'object', description: 'Same parameters as code_review_preview; do not include execute fields.' }, previewId: { type: 'string' }, confirmed: { type: 'boolean', description: 'Attest current explicit review authorization after inspecting the preview. A matching explicit review request is sufficient; do not ask again. Preview-only or explicit wait-for-confirmation is not execution authorization.' } }, required: ['phase'] };
@@ -29,6 +30,8 @@ function terminalSummary(value) {
   if (value.persistence === 'failed') lines.push(finalPersistenceNotice);
   if (value.executionStatus === 'cancelled') lines.push(cancellationNotice);
   if (value.progress) lines.push('elapsedMs: ' + count(value.progress.elapsedMs));
+  const inventoryNotice = changeInventoryNotice(report?.changeInventory);
+  if (inventoryNotice && (report?.previewId || REPORT_STATUSES.includes(report?.status))) lines.push(inventoryNotice);
   if (report && REPORT_STATUSES.includes(report.status)) {
     lines.push('报告状态：' + report.status + '；任务结束不等于所有审查通过。');
     if (report.outdated) lines.push('报告已过期，仅对应原批准快照，不代表当前源码。');

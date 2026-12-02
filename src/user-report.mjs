@@ -1,3 +1,4 @@
+import { changeInventoryNotice } from './change-inventory-summary.mjs';
 import { reportSummaryData, verificationPresentation, modelComparisonValidated, singlePassCompletionData } from './report-summary.mjs';
 
 const rows = value => Array.isArray(value) ? value : [];
@@ -56,6 +57,9 @@ export function renderUserReport(report = {}, { maxFindings = 5 } = {}) {
   if (files.length > 20) output.push('- 另有 ' + (files.length - 20) + ' 个文件未展开。');
   if (!coverage.detailsComplete) output.push('- 文件明细未齐，以上仅为已加载内容。');
   output.push('', '## 2. 报告', '');
+  if (report.stagedContext === 'index') output.push('- 本次审查比较 Git 暂存区；上下文与规则也从索引读取，未使用未暂存正文。');
+  const inventoryNotice = changeInventoryNotice(report.changeInventory);
+  if (inventoryNotice) output.push('- ' + inventoryNotice);
   const size = report.size;
   if (size) {
     output.push('- 纳入审核正文：修改前 ' + size.oldSourceBytes + ' B，修改后 ' + size.newSourceBytes + ' B，合计 ' + size.sourceBytes + ' B；上下文 ' + size.contextBytes + ' B。');

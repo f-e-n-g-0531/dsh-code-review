@@ -106,7 +106,7 @@ export function prepareSinglePassInput(snapshot, { instructions, maxInputBytes, 
   // Keep top-level provenance/scope identities explicitly; do not accidentally send
   // capture caches, credentials, or excluded bodies through a snapshot-wide spread.
   const provenance = {};
-  for (const key of ['schemaVersion', 'vcs', 'root', 'baseline', 'history', 'changeScope', 'projectScope', 'workingScope', 'repositoryUuid', 'repositoryUrl', 'mergeSources', 'effectiveMergeSources']) {
+  for (const key of ['schemaVersion', 'vcs', 'root', 'baseline', 'history', 'changeScope', 'stagedContext', 'projectScope', 'workingScope', 'repositoryUuid', 'repositoryUrl', 'mergeSources', 'effectiveMergeSources']) {
     if (snapshot[key] !== undefined) provenance[key] = structuredClone(snapshot[key]);
   }
   const scope = snapshot.files.map(file => Object.fromEntries(['id', 'path', 'oldPath', 'kind', 'oldKind', 'newKind', 'rawStatus', 'eligibility', 'reason', 'leftExists', 'rightExists'].filter(key => file[key] !== undefined).map(key => [key, structuredClone(file[key])])));

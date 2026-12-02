@@ -26,14 +26,16 @@ export const CHANGE_SCOPE_PREVIEW_NOTICE = {
   unstaged: '本次审查范围是 Git 未暂存改动（index → 工作区）：已暂存内容只作为旧侧基线。',
 };
 
-export function changeScopeNotice(scope) {
-  return CHANGE_SCOPE_NOTICE[scope];
+const STAGED_INDEX_NOTICE = '本次比较为 Git 暂存区（HEAD → index）：显式上下文、自动依赖、调用方候选和规则均只读 Git 索引，不回退工作区。调用方非匹配正文仅用于本地导航，不发送模型。';
+
+export function changeScopeNotice(scope, stagedContext) {
+  return scope === 'staged' && stagedContext === 'index' ? STAGED_INDEX_NOTICE : CHANGE_SCOPE_NOTICE[scope];
 }
 
-export function changeScopeLabel(scope) {
-  return CHANGE_SCOPE_LABEL[scope];
+export function changeScopeLabel(scope, stagedContext) {
+  return scope === 'staged' && stagedContext === 'index' ? 'Git 暂存区（HEAD → index），上下文与规则也从索引读取' : CHANGE_SCOPE_LABEL[scope];
 }
 
-export function changeScopePreviewNotice(scope) {
-  return CHANGE_SCOPE_PREVIEW_NOTICE[scope];
+export function changeScopePreviewNotice(scope, stagedContext) {
+  return scope === 'staged' && stagedContext === 'index' ? STAGED_INDEX_NOTICE : CHANGE_SCOPE_PREVIEW_NOTICE[scope];
 }

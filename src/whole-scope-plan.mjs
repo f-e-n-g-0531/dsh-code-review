@@ -46,7 +46,7 @@ export function prepareWholeScope(snapshot, { instructions, scope, maxInputBytes
   const shared = {
     ...(migration?.contracts.length ? { migrationContracts: migration.contracts, migrationNotice: 'Host syntax navigation only, not source evidence or semantic migration proof. Compare the captured old public entry and delegated implementation under the same trigger; independent fresh verification remains required.' } : {}),
     ...(snapshot.projectScope ? { projectScope: snapshot.projectScope, reviewNotice: 'Full current-file review; empty left is a sentinel, not a historical baseline. changes are transport coordinates only, do not infer introduced regression.' } : {}),
-    ...(snapshot.changeScope ? { changeScope: snapshot.changeScope, changeScopeNotice: changeScopeNotice(snapshot.changeScope) } : {}),
+    ...(snapshot.changeScope ? { changeScope: snapshot.changeScope, changeScopeNotice: changeScopeNotice(snapshot.changeScope, snapshot.stagedContext) } : {}),
     contextSideNotice: CONTEXT_SIDE_NOTICE,
     ...(snapshot.businessRequirement !== undefined ? { businessRequirement: snapshot.businessRequirement, requirementNotice: REQUIREMENT_NOTICE } : {}),
     context: unique(snapshot.context ?? []), rules: unique(snapshot.rules ?? []),

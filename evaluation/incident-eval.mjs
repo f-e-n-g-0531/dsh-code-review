@@ -92,6 +92,27 @@ export function validateIncidentReport(report, expected) {
   return { complete: reportSummaryData(report).complete && report.outdated !== true, findings: report.findings.length };
 }
 
+// Call only after binding an artifact and establishing its exact candidate order.
+export function validateFindingJudgements(c, findingCount, artifactDigest, judgements) {
+  check(judgements === undefined || Array.isArray(judgements), 'finding judgements');
+  const seen = new Set(), matched = new Set();
+  for (const j of judgements ?? []) {
+    keys(j, ['findingIndex', 'reportSha256', 'outcome', 'expectationId', 'reviewer', 'judgementRef', 'evidenceRefs'], 'finding judgement');
+    signature({ reviewer: j.reviewer, judgementRef: j.judgementRef }); strings(j.evidenceRefs, 'finding evidence references');
+    check(count(findingCount) && count(j.findingIndex) && j.findingIndex < findingCount && !seen.has(j.findingIndex), 'finding index');
+    seen.add(j.findingIndex);
+    check(j.reportSha256 === artifactDigest, 'judgement report digest');
+    check(['truePositive', 'falsePositive', 'harmful', 'unresolved'].includes(j.outcome), 'finding outcome');
+    const e = c.expectations.find(e => e.id === j.expectationId);
+    if (j.expectationId !== undefined) check(e, 'unknown expectation');
+    if (j.outcome === 'truePositive') {
+      check(e?.kind === 'positive' && !matched.has(e.id), 'unique positive match'); matched.add(e.id);
+    }
+    if (j.outcome === 'harmful' && e) check(e.kind === 'harmful', 'harmful expectation');
+    if (j.outcome === 'falsePositive' && e) check(e.kind === 'negative', 'negative expectation');
+  }
+}
+
 /** Runs are pre-registered in the manifest: omissions remain incomplete observations.
  * No matcher, model verifier or retry selector can promote a hypothesis into gold.
  * Recall/clean rates use all planned runs; unresolved or missing observations make
@@ -112,44 +133,38 @@ export function evaluateIncidentRuns(manifest, runs) {
     check(['completed', 'failed', 'cancelled', 'interrupted'].includes(run.jobStatus), 'job status');
     if (run.elapsedMs !== undefined) check(Number.isFinite(run.elapsedMs) && run.elapsedMs >= 0, 'elapsed time');
     if (run.report !== undefined && run.report !== null) validateIncidentReport(run.report, c.identity);
-    check(run.judgements === undefined || Array.isArray(run.judgements), 'finding judgements');
-    const seen = new Set(), matched = new Set();
-    const reportSha256 = run.report ? incidentReportDigest(run.report) : null;
-    for (const j of run.judgements ?? []) {
-      keys(j, ['findingIndex', 'reportSha256', 'outcome', 'expectationId', 'reviewer', 'judgementRef', 'evidenceRefs'], 'finding judgement');
-      signature({ reviewer: j.reviewer, judgementRef: j.judgementRef }); strings(j.evidenceRefs, 'finding evidence references');
-      check(run.report && count(j.findingIndex) && j.findingIndex < run.report.findings.length && !seen.has(j.findingIndex), 'finding index');
-      seen.add(j.findingIndex);
-      check(j.reportSha256 === reportSha256, 'judgement report digest');
-      check(['truePositive', 'falsePositive', 'harmful', 'unresolved'].includes(j.outcome), 'finding outcome');
-      const e = c.expectations.find(e => e.id === j.expectationId);
-      if (j.expectationId !== undefined) check(e, 'unknown expectation');
-      if (j.outcome === 'truePositive') {
-        check(e?.kind === 'positive' && !matched.has(e.id), 'unique positive match'); matched.add(e.id);
-      }
-      if (j.outcome === 'harmful' && e) check(e.kind === 'harmful', 'harmful expectation');
-      if (j.outcome === 'falsePositive' && e) check(e.kind === 'negative', 'negative expectation');
-    }
+    validateFindingJudgements(c, run.report?.findings.length, run.report && incidentReportDigest(run.report), run.judgements);
     observed.set(key, run);
   }
-  const quality = { truePositive: 0, falsePositive: 0, harmful: 0, unresolved: 0, expectedPositives: 0, confirmedRuns: 0, unadjudicatedRuns: 0, cleanRuns: 0, cleanRunsWithFindings: 0, cleanRunsWithFalsePositive: 0, cleanRunsWithHarmful: 0, cleanRunsResolved: 0 };
-  const operations = { plannedRuns: 0, suppliedRuns: runs.length, missingRuns: 0, completeRuns: 0, incompleteRuns: 0, calls: 0, callsKnownRuns: 0, elapsedMs: 0, elapsedKnownRuns: 0 };
-  const results = [];
-  for (const c of manifest.cases) for (const runId of c.runIds) {
+  return summarizeIncidentObservations(manifest.cases, (c, runId) => {
     const run = observed.get(JSON.stringify([c.id, runId])), report = run?.report;
-    const complete = !!report && run.jobStatus === 'completed' && validateIncidentReport(report, c.identity).complete;
+    if (!run) return undefined;
+    return { complete: !!report && run.jobStatus === 'completed' && validateIncidentReport(report, c.identity).complete,
+      findingCount: report?.findings.length, judgements: run.judgements,
+      calls: report?.modelCalls ?? report?.diagnostics?.modelCalls, elapsedMs: run.elapsedMs };
+  });
+}
+
+// Shared accounting of artifact-validated observations; does not validate provenance.
+export function summarizeIncidentObservations(cases, getObservation) {
+  const quality = { truePositive: 0, falsePositive: 0, harmful: 0, unresolved: 0, expectedPositives: 0, confirmedRuns: 0, unadjudicatedRuns: 0, cleanRuns: 0, cleanRunsWithFindings: 0, cleanRunsWithFalsePositive: 0, cleanRunsWithHarmful: 0, cleanRunsResolved: 0 };
+  const operations = { plannedRuns: 0, suppliedRuns: 0, missingRuns: 0, completeRuns: 0, incompleteRuns: 0, calls: 0, callsKnownRuns: 0, elapsedMs: 0, elapsedKnownRuns: 0 };
+  const results = [];
+  for (const c of cases) for (const runId of c.runIds) {
+    const run = getObservation(c, runId), complete = run?.complete === true;
     operations.plannedRuns++; operations[complete ? 'completeRuns' : 'incompleteRuns']++;
     if (!run) operations.missingRuns++;
-    const calls = report?.modelCalls ?? report?.diagnostics?.modelCalls;
+    else operations.suppliedRuns++;
+    const calls = run?.calls;
     if (calls !== undefined) { operations.calls += calls; operations.callsKnownRuns++; }
     if (run?.elapsedMs !== undefined) { operations.elapsedMs += run.elapsedMs; operations.elapsedKnownRuns++; }
     const gold = c.adjudication.status === 'confirmed', positives = c.expectations.filter(e => e.kind === 'positive').length;
     quality[gold ? 'confirmedRuns' : 'unadjudicatedRuns']++;
-    const row = { caseId: c.id, runId, gold, complete, findingCount: report?.findings.length ?? null, truePositive: 0, falsePositive: 0, harmful: 0, unresolved: 0 };
+    const row = { caseId: c.id, runId, gold, complete, findingCount: run?.findingCount ?? null, truePositive: 0, falsePositive: 0, harmful: 0, unresolved: 0 };
     if (gold) {
       quality.expectedPositives += positives;
       const judges = new Map((run?.judgements ?? []).map(j => [j.findingIndex, j]));
-      for (let i = 0; i < (report?.findings.length ?? 0); i++) row[judges.get(i)?.outcome ?? 'unresolved']++;
+      for (let i = 0; i < (run?.findingCount ?? 0); i++) row[judges.get(i)?.outcome ?? 'unresolved']++;
       for (const k of ['truePositive', 'falsePositive', 'harmful', 'unresolved']) quality[k] += row[k];
       if (!positives) {
         quality.cleanRuns++;

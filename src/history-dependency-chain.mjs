@@ -35,6 +35,7 @@ export async function captureHistoryDependencyChain(root,files,history,context,o
    await lookup(side,[...probes]);const paths=[...maps[side]].filter(([,e])=>e).map(([p])=>p),plans=[];
    for(let i=0;i<frontier[side].length;i+=200)plans.push(contextCandidates(frontier[side].slice(i,i+200),paths,{includeChanged:true}));
    for(const plan of plans){truncated ||= plan.truncated;for(const entry of plan.candidates){
+    if(options.excludedChangedPaths?.has(entry.path))continue;
     const changed=files.find(f=>f.path===entry.path);
     if(changed){if(side!=='old'||changed.rawStatus!=='D')continue;}
     if(reserved.has(entry.path))continue;

@@ -12,6 +12,7 @@ import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { captureGitHistory } from './git-history.mjs';
 import { captureGit } from './git.mjs';
+import { stagedContextReader } from './staged-context.mjs';
 import { captureProjectRules } from './project-rules.mjs';
 import { captureSvn } from './svn.mjs';
 import { captureSvnHistory } from './svn-history.mjs';
@@ -57,6 +58,9 @@ export async function captureSnapshot(cwd, options = {}) {
   const { rulePaths, contextPaths, maxContextFiles, maxSnapshotBytes } = validateSnapshotOptions(options);
 
   const type = await snapshotCapturePhase('detect-vcs', () => detectVcs(cwd));
+  if (options.stagedContext !== undefined && (options.stagedContext !== 'index' || options.changeScope !== 'staged' || type !== 'git' || (options.reviewMode !== undefined && options.reviewMode !== 'changes'))) {
+    throw new Error('stagedContext=index requires a staged Git working-copy changes review');
+  }
   if (options.changeScope !== undefined) {
     if (typeof options.changeScope !== 'string' || !CHANGE_SCOPES.includes(options.changeScope)) throw new Error('Invalid changeScope; expected worktree, staged or unstaged');
     if (['commit', 'baseRevision', 'targetRevision', 'svnRevision', 'svnBaseRevision', 'svnTargetRevision', 'svnBasePath', 'svnTargetPath'].some(key => options[key] !== undefined)) throw new Error('changeScope applies to Git working-copy comparison only');
@@ -85,16 +89,46 @@ export async function captureSnapshot(cwd, options = {}) {
   }
   const capture = type === 'git' ? captureGit : captureSvn;
   const snapshot = await snapshotCapturePhase('working-capture', () => capture(cwd, options));
+  const indexReader = options.stagedContext === 'index' ? stagedContextReader(snapshot.root, options) : undefined;
+  const changedPaths = new Map(snapshot.files.map(file => [file.path, file]));
+  const excludedChangedPaths = new Set();
+  for (const file of snapshot.changeInventory?.excluded ?? []) {
+    if (!changedPaths.has(file.path)) {
+      excludedChangedPaths.add(file.path);
+      changedPaths.set(file.path, file);
+    }
+  }
+  for (const file of [...(indexReader ? snapshot.files : []), ...(snapshot.changeInventory?.excluded ?? [])]) {
+    if (file.oldPath && !changedPaths.has(file.oldPath)) {
+      excludedChangedPaths.add(file.oldPath);
+      changedPaths.set(file.oldPath, { path: file.oldPath, eligibility: 'excluded' });
+    }
+  }
+  const ruleOptions = {
+    signal: options.signal,
+    files: [...changedPaths.values()],
+    ...(indexReader ? { read: async (root, name, scope) => {
+      const item = await indexReader.read(root, name, scope);
+      const changed = changedPaths.get(name);
+      if (changed && changed.right?.hash !== item.hash) throw new Error('Index rule differs from staged change');
+      return item;
+    } } : {}),
+  };
   const captured = await snapshotCapturePhase('working-context', async () => {
     if (!Array.isArray(rulePaths) || rulePaths.some(name => contextPaths.includes(name))) throw new Error('Rule paths must be separate from context paths');
-    const rules = await captureProjectRules(snapshot.root, rulePaths, { signal: options.signal, files: snapshot.files });
+    for (const name of contextPaths) {
+      const changed = changedPaths.get(name);
+      if (changed && changed.eligibility !== 'reviewable') throw new Error('Context path is an excluded or blocked change');
+    }
+    const rules = await captureProjectRules(snapshot.root, rulePaths, ruleOptions);
+    const adapters = { read: indexReader?.read, excludedChangedPaths };
     const navigationBudget = type === 'svn' ? createSvnNavigationBudget(options.signal) : undefined;
     const navigationOptions = navigationBudget ? { ...options, signal: navigationBudget.signal, svnNavigationBudget: navigationBudget } : options;
 
     const context = [];
     let autoContext, index, verifyDependencies, explicitSeeds = [], indexOptions = options;
     if (options.autoContext === true && type === 'git') {
-      const chain = await captureDependencyChain(snapshot.root, snapshot.files, options);
+      const chain = await captureDependencyChain(snapshot.root, snapshot.files, options, adapters);
       explicitSeeds = chain.explicitSeeds;
       context.push(...chain.context);
       autoContext = chain.autoContext;
@@ -117,15 +151,18 @@ export async function captureSnapshot(cwd, options = {}) {
     }
 
     for (const name of [...new Set(contextPaths)].sort()) {
-      const changed = snapshot.files.find(f => f.path === name);
+      const changed = changedPaths.get(name);
       if (changed) {
         if (changed.eligibility !== 'reviewable') throw new Error('Context path is an excluded or blocked change');
         if (changed.rightExists === false) throw new Error('Deleted path cannot be working context');
         if (changed.specialData) throw new Error('SVN link records cannot be working source context');
+        if (indexReader && (await indexReader.read(snapshot.root, name)).hash !== changed.right.hash) throw new Error('Index context differs from staged change');
         context.push({ path: name, ...changed.right, ...(changed.eolMapping?.new ? { eolMapping: structuredClone(changed.eolMapping.new) } : {}) });
       } else {
         const seed = explicitSeeds.find(c => c.path === name);
-        const item = type === 'svn' && options.autoContext !== true && seed ? structuredClone(seed) : { path: name, ...await measureSnapshotLocalSource(() => readLocal(snapshot.root, name, indexOptions)) };
+        const item = indexReader ? (seed ?? { path: name, ...await indexReader.read(snapshot.root, name, indexOptions) })
+          : type === 'svn' && options.autoContext !== true && seed ? structuredClone(seed)
+          : { path: name, ...await measureSnapshotLocalSource(() => readLocal(snapshot.root, name, indexOptions)) };
         if (seed && seed.hash !== item.hash) throw new Error('Explicit dependency seed changed during capture');
         if (seed?.eolMapping) item.eolMapping = structuredClone(seed.eolMapping);
         if (seed?.keywordMapping) item.keywordMapping = structuredClone(seed.keywordMapping);
@@ -135,7 +172,9 @@ export async function captureSnapshot(cwd, options = {}) {
 
     let callerDiscovery, verifyCallers;
     if (options.callerScopePaths !== undefined) {
-      const callers = await (type === 'git' ? captureCallers : captureSvnCallers)(snapshot.root, snapshot.files, options.callerScopePaths, type === 'svn' ? navigationOptions : options);
+      const callers = type === 'git'
+        ? await captureCallers(snapshot.root, snapshot.files, options.callerScopePaths, options, adapters)
+        : await captureSvnCallers(snapshot.root, snapshot.files, options.callerScopePaths, navigationOptions);
       verifyCallers = callers.verify;
       callerDiscovery = { ...callers.discovery, capturedPaths: [] };
       for (const item of callers.context) {
@@ -155,10 +194,11 @@ export async function captureSnapshot(cwd, options = {}) {
     return { context, callerDiscovery, autoContext, rules, index, indexOptions, verifyExplicit, verifyDependencies, verifyCallers };
   });
   const { context, callerDiscovery, autoContext, rules, index, indexOptions, verifyExplicit, verifyDependencies, verifyCallers } = captured;
+  let stagedContextIdentity;
   await snapshotCapturePhase('working-recheck', async () => {
     // Re-capture verifies both selected sides while collecting explicit context.
     if ((await capture(cwd, indexOptions)).id !== snapshot.id) throw new Error('Snapshot changed while collecting context');
-    for (const item of context) {
+    for (const item of indexReader ? [] : context) {
       // Overlapping staged context reuses the approved index side, not local bytes.
       // The same-side re-capture above verifies its content and index identity,
       // including when the working file differs or no longer exists.
@@ -166,14 +206,17 @@ export async function captureSnapshot(cwd, options = {}) {
       if ((await measureSnapshotLocalSource(() => readLocal(snapshot.root, item.path, indexOptions))).hash !== item.hash) throw new Error('Context changed during capture');
     }
     if (index && (await (type === 'git' ? gitContextIndex : svnContextIndex)(snapshot.root, indexOptions)).fingerprint !== index.fingerprint) throw new Error('Tracked context index changed during capture');
-    const verifiedRules = await captureProjectRules(snapshot.root, rulePaths, { signal: options.signal, files: snapshot.files });
-    if (JSON.stringify(verifiedRules) !== JSON.stringify(rules)) throw new Error('Rules changed during capture');
+    if (!indexReader) {
+      const verifiedRules = await captureProjectRules(snapshot.root, rulePaths, ruleOptions);
+      if (JSON.stringify(verifiedRules) !== JSON.stringify(rules)) throw new Error('Rules changed during capture');
+    }
     if (verifyExplicit) await verifyExplicit();
     if (verifyDependencies) await verifyDependencies();
     if (verifyCallers) await verifyCallers();
+    if (indexReader) stagedContextIdentity = await indexReader.verify();
   });
 
-  const result = { ...snapshot, context, ...(callerDiscovery ? { callerDiscovery } : {}), ...(autoContext ? { autoContext } : {}), ...(rules.length ? { rules } : {}) };
+  const result = { ...snapshot, ...(indexReader ? { stagedContext: 'index', stagedContextIdentity } : {}), context, ...(callerDiscovery ? { callerDiscovery } : {}), ...(autoContext ? { autoContext } : {}), ...(rules.length ? { rules } : {}) };
   delete result.id;
   const serialized = JSON.stringify(result);
   if (Buffer.byteLength(serialized) > maxSnapshotBytes) throw new Error('Snapshot size limit exceeded');

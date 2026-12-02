@@ -8,6 +8,7 @@ import { checked } from './process.mjs';
 import { hash, decode, relativePath } from './content.mjs';
 import { lookupGitTreePaths } from './git-tree-lookup.mjs';
 import { measureSnapshotCommand } from './snapshot-capture-metrics.mjs';
+import { GIT_SOURCE_MAX_FILES, GIT_INVENTORY_MAX_ENTRIES, GIT_INVENTORY_MAX_BYTES, projectGitChangeInventory } from './git.mjs';
 
 const utf8 = b => new TextDecoder('utf-8', { fatal: true }).decode(b);
 const SHA = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
@@ -42,19 +43,19 @@ function parseCommitParents(object) {
 function parseDiffMeta(raw) {
   if (raw.at(-1) === '') raw.pop();
   if (raw.length % 2) throw new Error('Invalid historical diff metadata');
-  const left = new Map(), right = new Map(), names = [];
+  if (raw.length / 2 > GIT_INVENTORY_MAX_ENTRIES) throw new Error('Git change inventory entry limit exceeded');
+  const left = new Map(), right = new Map(), names = new Set();
   for (let i = 0; i < raw.length; i += 2) {
     const m = /^:(\d{6}) (\d{6}) ([\da-f]{40}|[\da-f]{64}) ([\da-f]{40}|[\da-f]{64}) ([AMDT])$/.exec(raw[i]);
     if (!m) throw new Error('Invalid historical diff metadata');
     const name = relativePath(raw[i + 1]);
-    if (names.includes(name)) throw new Error('Duplicate historical change');
-    names.push(name);
+    if (names.has(name)) throw new Error('Duplicate historical change');
+    names.add(name);
     for (const [map, mode, oid] of [[left, m[1], m[3]], [right, m[2], m[4]]]) {
       if (mode !== '000000') map.set(name, { mode, type: mode === '160000' ? 'commit' : 'blob', oid });
     }
   }
-  names.sort();
-  return { left, right, names };
+  return { left, right, names: [...names].sort() };
 }
 
 // Literal, nonrecursive lookups cannot enumerate a supplied directory or wildcard.
@@ -67,8 +68,8 @@ async function lookupPaths(root, oid, map, requested, options) {
 
 // Object-only capture: no checkout, worktree reads, external diff or fetch.
 export async function captureGitHistory(cwd, options = {}) {
-  const { commit, baseRevision, targetRevision, selectedPaths, signal, maxFiles = 200, maxFileBytes = 256 * 1024, maxSnapshotBytes = 4 * 1024 * 1024 } = options;
-  if (!Number.isSafeInteger(maxFiles) || maxFiles < 1 || maxFiles > 200 || !Number.isSafeInteger(maxFileBytes) || maxFileBytes < 1 || maxFileBytes > 256 * 1024 || !Number.isSafeInteger(maxSnapshotBytes) || maxSnapshotBytes < 1 || maxSnapshotBytes > 4 * 1024 * 1024) throw new Error('Invalid historical capture limits');
+  const { commit, baseRevision, targetRevision, selectedPaths, signal, maxFiles = GIT_SOURCE_MAX_FILES, maxFileBytes = 256 * 1024, maxSnapshotBytes = 4 * 1024 * 1024 } = options;
+  if (!Number.isSafeInteger(maxFiles) || maxFiles < 1 || maxFiles > GIT_SOURCE_MAX_FILES || !Number.isSafeInteger(maxFileBytes) || maxFileBytes < 1 || maxFileBytes > 256 * 1024 || !Number.isSafeInteger(maxSnapshotBytes) || maxSnapshotBytes < 1 || maxSnapshotBytes > 4 * 1024 * 1024) throw new Error('Invalid historical capture limits');
   if (selectedPaths !== undefined && (!Array.isArray(selectedPaths) || selectedPaths.some(p => relativePath(p) !== p))) throw new Error('Invalid selected paths');
 
   const root = await realpath(utf8(await gitAt(cwd, ['rev-parse', '--show-toplevel'], options)).replace(/\r?\n$/, ''));
@@ -88,24 +89,46 @@ export async function captureGitHistory(cwd, options = {}) {
   }
 
   // Metadata scales with changed paths, not every tracked file in either tree.
-  const raw = utf8(await gitAt(root, ['diff-tree', '--no-abbrev', '--raw', '-z', '-r', '--no-renames', '--no-ext-diff', '--no-textconv', '--no-commit-id', ...(base ? [base, target] : ['--root', target]), '--'], options)).split('\0');
-  const { left, right, names } = parseDiffMeta(raw);
-
-  if (names.length > maxFiles) throw new Error('Historical change count limit exceeded');
-  if (selectedPaths?.some(p => !names.includes(p))) throw new Error('Selected path is not a historical change');
+  let raw;
+  try {
+    raw = await gitAt(root, ['diff-tree', '--no-abbrev', '--raw', '-z', '-r', '--no-renames', '--no-ext-diff', '--no-textconv', '--no-commit-id', ...(base ? [base, target] : ['--root', target]), '--'], options, GIT_INVENTORY_MAX_BYTES);
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (error.message === 'Command output limit exceeded') throw new Error('Git change inventory byte limit exceeded');
+    throw error;
+  }
+  const { left, right, names } = parseDiffMeta(utf8(raw).split('\0'));
+  const known = new Set(names), selected = selectedPaths && new Set(selectedPaths);
+  if (selectedPaths?.some(p => !known.has(p))) throw new Error('Selected path is not a historical change');
 
   const filter = diffFilter(options);
-  const files = [];
-  let filesBytes = 2; // JSON array brackets.
-  for (const name of names) {
-    signal?.throwIfAborted();
-    const l = left.get(name), r = right.get(name);
-    const item = { id: hash(name), path: name, rawStatus: !l ? 'A' : !r ? 'D' : 'M', eligibility: 'reviewable', properties: [] };
+  const candidates = names.map(name => {
+    const item = { id: hash(name), path: name, rawStatus: !left.has(name) ? 'A' : !right.has(name) ? 'D' : 'M', eligibility: 'reviewable', properties: [] };
     const exclusion = isSecretPath(name) ? 'Credential path excluded'
-      : selectedPaths && !selectedPaths.includes(name) ? 'Not explicitly selected' : filter.reason(name);
-    if (exclusion) { item.eligibility = 'excluded'; item.reason = exclusion; }
-    else try {
-      for (const e of [l, r].filter(Boolean)) if (e.type !== 'blob' || !['100644', '100755'].includes(e.mode)) throw new Error('Historical link or submodule excluded');
+      : selected && !selected.has(name) ? 'Not explicitly selected' : filter.reason(name);
+    return { item, exclusion };
+  });
+  const included = candidates.filter(candidate => !candidate.exclusion);
+  if (included.length > maxFiles) throw new Error('Historical change count limit exceeded for Git source capture');
+  const manifest = projectGitChangeInventory(candidates);
+  const { files, changeInventory } = manifest;
+  const changedFiles = changeInventory ? [...files, ...changeInventory.excluded] : files;
+  const changedByPath = new Map(changedFiles.map(file => [file.path, file]));
+  // Large metadata-only inventory is accounted before any source read. Small
+  // captures keep the historical prefix check: a trailing excluded item does
+  // not mask a context error before the final full-snapshot budget check.
+  let filesBytes = changeInventory ? Buffer.byteLength(JSON.stringify(manifest)) : 2;
+  if (filesBytes > maxSnapshotBytes) throw new Error('Historical snapshot limit exceeded');
+  for (const { item, exclusion } of changeInventory ? included : candidates) {
+    signal?.throwIfAborted();
+    if (!changeInventory) {
+      filesBytes += Number(item !== files[0]) + Buffer.byteLength(JSON.stringify(item));
+      if (exclusion) continue;
+    }
+    const metadataBytes = Buffer.byteLength(JSON.stringify(item));
+    const l = left.get(item.path), r = right.get(item.path);
+    try {
+      for (const e of [l, r].filter(Boolean)) if (!REGULAR_BLOB(e)) throw new Error('Historical link or submodule excluded');
       const read = async e => decode(e ? await gitAt(root, ['cat-file', 'blob', e.oid], options, maxFileBytes) : Buffer.alloc(0));
       item.left = await read(l);
       item.right = await read(r);
@@ -116,9 +139,8 @@ export async function captureGitHistory(cwd, options = {}) {
       item.eligibility = 'blocked'; item.reason = error.message;
       delete item.left; delete item.right;
     }
-    filesBytes += (files.length ? 1 : 0) + Buffer.byteLength(JSON.stringify(item));
-    if (!exclusion && filesBytes > maxSnapshotBytes) throw new Error('Historical snapshot limit exceeded');
-    files.push(item);
+    filesBytes += Buffer.byteLength(JSON.stringify(item)) - metadataBytes;
+    if (filesBytes > maxSnapshotBytes) throw new Error('Historical snapshot limit exceeded');
   }
 
   const rulePaths = options.rulePaths ?? [];
@@ -141,7 +163,7 @@ export async function captureGitHistory(cwd, options = {}) {
 
   const captureContext = async name => {
     relativePath(name); assertNonSecretPath(name);
-    const changed = files.find(f => f.path === name);
+    const changed = changedByPath.get(name);
     if (changed) {
       if (changed.eligibility !== 'reviewable' || changed.rightExists === false) throw new Error('Historical context is excluded blocked or deleted');
       return { path: name, ...changed.right };
@@ -156,7 +178,7 @@ export async function captureGitHistory(cwd, options = {}) {
   for (const name of [...new Set(contextPaths)].sort()) context.push(await captureContext(name));
 
   for (const name of [...oldContextPaths].sort()) {
-    const changed = files.find(f => f.path === name);
+    const changed = changedByPath.get(name);
     if (changed) {
       if (changed.eligibility !== 'reviewable' || !left.has(name)) throw new Error('Old context conflicts with excluded blocked or absent old change');
       continue;
@@ -168,7 +190,7 @@ export async function captureGitHistory(cwd, options = {}) {
   }
 
   const rules = await captureProjectRules(root, rulePaths, {
-    signal, files,
+    signal, files: changedFiles,
     read: async (_root, name, { maxFileBytes: limit }) => {
       const entry = right.get(name);
       if (!REGULAR_BLOB(entry)) throw new Error('Historical rule not a target regular blob');
@@ -176,12 +198,15 @@ export async function captureGitHistory(cwd, options = {}) {
     },
   });
 
+  const navigationOptions = changeInventory
+    ? { ...options, excludedChangedPaths: new Set(changeInventory.excluded.map(file => file.path)) }
+    : options;
   let autoContext;
-  if (options.autoContext === true) autoContext = await captureHistoryDependencyChain(root, files, { base, target }, context, options);
+  if (options.autoContext === true) autoContext = await captureHistoryDependencyChain(root, files, { base, target }, context, navigationOptions);
 
   let callerDiscovery;
   if (options.callerScopePaths !== undefined) {
-    const callers = await captureHistoryCallers(root, files, { base, target }, options.callerScopePaths, options);
+    const callers = await captureHistoryCallers(root, files, { base, target }, options.callerScopePaths, navigationOptions);
     callerDiscovery = callers.discovery;
     for (const item of callers.context) {
       const matches = callerDiscovery.candidates.filter(c => c.fromPath === item.path);
@@ -205,7 +230,7 @@ export async function captureGitHistory(cwd, options = {}) {
     }
   }
 
-  const snapshot = { context, ...(callerDiscovery ? { callerDiscovery } : {}), ...(rules.length ? { rules } : {}), ...(autoContext ? { autoContext } : {}), schemaVersion: 1, vcs: 'git', root, baseline: base, history: { mode: commit !== undefined ? 'commit' : 'range', base, target, semantics: 'exact-tree-endpoints; renames represented as add/delete' }, files };
+  const snapshot = { context, ...(callerDiscovery ? { callerDiscovery } : {}), ...(rules.length ? { rules } : {}), ...(autoContext ? { autoContext } : {}), schemaVersion: 1, vcs: 'git', root, baseline: base, history: { mode: commit !== undefined ? 'commit' : 'range', base, target, semantics: 'exact-tree-endpoints; renames represented as add/delete' }, ...manifest };
   const serialized = JSON.stringify(snapshot);
   if (Buffer.byteLength(serialized) > maxSnapshotBytes) throw new Error('Historical snapshot limit exceeded');
   return { ...snapshot, id: hash(serialized) };
