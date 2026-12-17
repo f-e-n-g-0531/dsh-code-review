@@ -1,6 +1,6 @@
 {
   "name": "@feng0531/dsh-code-review",
-  "version": "0.96.3",
+  "version": "0.96.4",
   "private": false,
   "license": "MIT",
   "publishConfig": {
@@ -58,7 +58,7 @@
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
-    "@deepseek-ai/schemastery": "3.19.0",
+    "@deepseek-ai/schemastery": "3.20.1",
     "fast-xml-parser": "5.11.2"
   },
   "devDependencies": {

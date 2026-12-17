@@ -2,6 +2,10 @@
 
 本文件介绍对使用者有意义的变化。安装与参数见 [README](README.md)，本次发布正文见 [发布说明](RELEASE-NOTES.md)。历史提交和安装包保留在 [GitHub Releases](https://github.com/f-e-n-g-0531/dsh-code-review/releases)；本文不把开发日志当作功能介绍。
 
+## 0.96.4 — 兼容 DSH 0.3.0-rc.3
+
+- 更新审核插件的配置依赖，适配 DSH 0.3.0-rc.3。审核范围、模型选择和原有配置项保持不变。
+
 ## 0.96.3 — 双渠道独立部署
 
 - npm 与 GitHub Release 分别记录部署状态，共用同一份安装包；审核功能及安装方式不变。
